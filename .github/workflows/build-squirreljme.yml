@@ -44,6 +44,8 @@ jobs:
           unzip -q Java_V65_Native_Diagnostic_Source.zip -d diagnostic
           cd source/SquirrelJME-SquirrelJME-b985695
           patch -p1 < "$GITHUB_WORKSPACE/diagnostic/v65-native.patch"
+          # Fix the missing semicolon in the snapshot-disabled branch.
+          sed -i 's/sjme_emitB("-Xsnapshot support not enabled.")$/sjme_emitB("-Xsnapshot support not enabled.");/' nanocoat/src/boot.c
           # A statically linked archive is needed for RetroArch Web.
           sed -i 's/^if(LIBRETRO_REALLY_STATIC)$/if(EMSCRIPTEN OR LIBRETRO_REALLY_STATIC)/' \
             nanocoat/frontend/libretro/CMakeLists.txt
