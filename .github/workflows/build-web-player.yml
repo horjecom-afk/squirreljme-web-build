@@ -1,0 +1,55 @@
+name: Build SquirrelJME browser player
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: Link RetroArch Web with SquirrelJME 0.3.1
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract compiled core and runtime
+        run: |
+          unzip -q squirreljme-native-core-0.3.1.zip -d native
+          unzip -q squirreljme-runtime-0.3.1.zip -d runtime
+          test -s native/build-core/squirreljme_libretro_emscripten.a
+          unzip -t runtime/squirreljme-0.3.1-fast.jar
+      - name: Install matching Emscripten SDK
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git
+          cd emsdk
+          ./emsdk install 3.1.46
+          ./emsdk activate 3.1.46
+      - name: Fetch RetroArch 1.22.2
+        run: |
+          git clone --depth 1 --branch v1.22.2 https://github.com/libretro/RetroArch.git retroarch
+          git -C retroarch rev-parse HEAD
+      - name: Link browser engine
+        run: |
+          source emsdk/emsdk_env.sh
+          emcc --version
+          cp native/build-core/squirreljme_libretro_emscripten.a retroarch/libretro_emscripten.bc
+          cd retroarch
+          emmake make -f Makefile.emscripten LIBRETRO=squirreljme HAVE_THREADS=0 -j2 all
+          test -s squirreljme_libretro.js
+          test -s squirreljme_libretro.wasm
+      - name: Collect compiled browser engine
+        run: |
+          mkdir -p output
+          cp retroarch/squirreljme_libretro.js retroarch/squirreljme_libretro.wasm output/
+          cp runtime/squirreljme-0.3.1-fast.jar output/
+          if [ -f retroarch/squirreljme_libretro.data ]; then
+            cp retroarch/squirreljme_libretro.data output/
+          fi
+          python3 -c 'from pathlib import Path; assert Path("output/squirreljme_libretro.wasm").read_bytes()[:4] == bytes([0,97,115,109])'
+          (cd output && sha256sum * > SHA256SUMS.txt)
+          ls -lh output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: squirreljme-web-player-0.3.1
+          path: output/
+          if-no-files-found: error
