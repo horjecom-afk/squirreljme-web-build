@@ -1,4 +1,4 @@
-name: Build SquirrelJME browser player
+name: Build SquirrelJME browser player V67
 on:
   workflow_dispatch:
 
@@ -12,11 +12,63 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Extract compiled core and runtime
+      - name: Extract and patch uploaded source
         run: |
-          unzip -q squirreljme-native-core-0.3.1.zip -d native
+          unzip -q SquirrelJME-SquirrelJME-0.3.1-44-gb985695.zip -d source
+          unzip -q Java_V65_Native_Diagnostic_Source.zip -d diagnostic
+          cd source/SquirrelJME-SquirrelJME-b985695
+          patch -p1 < "$GITHUB_WORKSPACE/diagnostic/v65-native.patch"
+          # Fix the missing semicolon in the snapshot-disabled branch.
+          sed -i 's/sjme_emitB("-Xsnapshot support not enabled.")$/sjme_emitB("-Xsnapshot support not enabled.");/' nanocoat/src/boot.c
+          # A statically linked archive is needed for RetroArch Web.
+          sed -i 's/^if(LIBRETRO_REALLY_STATIC)$/if(EMSCRIPTEN OR LIBRETRO_REALLY_STATIC)/' \
+            nanocoat/frontend/libretro/CMakeLists.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('nanocoat/lib/base/nativeNone.c')
+          s=p.read_text()
+          a='#if defined(SJME_CONFIG_HAS_OS_PC_DOS)\n\t*outStyle = &sjme_path_styles[SJME_PATH_STYLE_DOS];'
+          b='#if defined(__EMSCRIPTEN__)\n\t*outStyle = &sjme_path_styles[SJME_PATH_STYLE_POSIX];\n#elif defined(SJME_CONFIG_HAS_OS_PC_DOS)\n\t*outStyle = &sjme_path_styles[SJME_PATH_STYLE_DOS];'
+          assert s.count(a)==1
+          p.write_text(s.replace(a,b))
+          p=Path('nanocoat/lib/base/path.c')
+          s=p.read_text()
+          a='sjme_errorCode sjme_path_check(\n\tsjme_attrInNotNull const sjme_path* path)\n{\n\tsjme_errorCode error;'
+          b='static sjme_errorCode sjme_path_checkStructure(\n\tsjme_attrInNotNull const sjme_path* path)\n{'
+          assert s.count(a)==1
+          s=s.replace(a,b)
+          a='\t/* Special case, if an operating system does not support any form */'
+          b='\treturn SJME_ERROR_NONE;\n}\n\nsjme_errorCode sjme_path_check(\n\tsjme_attrInNotNull const sjme_path* path)\n{\n\tsjme_errorCode error;\n\tif (sjme_error_is(error = sjme_path_checkStructure(path)))\n\t\treturn sjme_error_default(error);\n\n'+a
+          assert s.count(a)==1
+          s=s.replace(a,b)
+          start=s.index('sjme_errorCode sjme_path_checkDenormal(')
+          end=s.index('sjme_errorCode sjme_path_checkDirSep(',start)
+          part=s[start:end]
+          a='if (sjme_error_is(error = sjme_path_check(path)))'
+          b='if (sjme_error_is(error = sjme_path_checkStructure(path)))'
+          assert part.count(a)==1
+          part=part.replace(a,b)
+          a='\t/* Get dot and dot dot styles. */'
+          b='\t/* A blank path has no style or names. */\n\tif (path->style == NULL)\n\t\treturn path->length == 0 && path->nameCount == 0 ?\n\t\t\tSJME_ERROR_NONE : SJME_ERROR_ILLEGAL_STATE;\n\n'+a
+          assert part.count(a)==1
+          part=part.replace(a,b)
+          a='\t\tlen = -1;\n\t\tstr = NULL;\n\t\tif (sjme_error_is(error = sjme_path_getNameF(&len, &str,\n\t\t\tpath, i)) || len < 0 || str == NULL)\n\t\t\treturn sjme_error_default(error);'
+          b='\t\t/* Structural bounds have already been validated. Avoid re-entering\n\t\t * sjme_path_check through sjme_path_getNameF. */\n\t\tlen = path->names[i + 1] - path->names[i];\n\t\tstr = &path->chars[path->names[i]];'
+          assert part.count(a)==1
+          part=part.replace(a,b)
+          s=s[:start]+part+s[end:]
+          p.write_text(s)
+          p=Path('nanocoat/frontend/libretro/boot.c')
+          s=p.read_text()
+          a='\t/* Success! */\n\treturn true;\n\nfail_defaultLaunch:'
+          b='\tfprintf(stderr, "V67 native: boot succeeded\\n");\n\tfflush(stderr);\n'+a
+          assert s.count(a)==1
+          p.write_text(s.replace(a,b))
+          print('V67 path checks and boot marker patched.')
+          PY
+      - name: Extract previously compiled Java runtime
+        run: |
           unzip -q squirreljme-runtime-0.3.1.zip -d runtime
-          test -s native/build-core/squirreljme_libretro_emscripten.a
           unzip -t runtime/squirreljme-0.3.1-fast.jar
       - name: Install matching Emscripten SDK
         run: |
@@ -24,6 +76,22 @@ jobs:
           cd emsdk
           ./emsdk install 3.1.46
           ./emsdk activate 3.1.46
+      - name: Build the native core
+        run: |
+          source emsdk/emsdk_env.sh
+          emcc --version
+          emcmake cmake -S source/SquirrelJME-SquirrelJME-b985695/nanocoat -B build-core \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSQUIRRELJME_SPECIAL_BUILD_LIBRETRO=ON \
+            -DSQUIRRELJME_BINARY_OUTPUT_ROOT=1 \
+            -DSQUIRRELJME_ENABLE_TESTING=OFF \
+            -DSQUIRRELJME_ENABLE_PACKING=OFF \
+            -DLIBRETRO_SUFFIX=_emscripten
+          cmake --build build-core --target squirreljme_libretro --parallel 2
+          test -s build-core/squirreljme_libretro_emscripten.a
+          mkdir -p artifacts/core
+          find build-core -type f -name '*.a' -exec cp --parents {} artifacts/core/ \;
+          emar t build-core/squirreljme_libretro_emscripten.a
       - name: Fetch RetroArch 1.22.2
         run: |
           git clone --depth 1 --branch v1.22.2 https://github.com/libretro/RetroArch.git retroarch
@@ -32,7 +100,7 @@ jobs:
         run: |
           source emsdk/emsdk_env.sh
           emcc --version
-          cp native/build-core/squirreljme_libretro_emscripten.a retroarch/libretro_emscripten.bc
+          cp build-core/squirreljme_libretro_emscripten.a retroarch/libretro_emscripten.bc
           cd retroarch
           emmake make -f Makefile.emscripten LIBRETRO=squirreljme HAVE_THREADS=0 -j2 all
           test -s squirreljme_libretro.js
@@ -50,6 +118,55 @@ jobs:
           ls -lh output
       - uses: actions/upload-artifact@v4
         with:
-          name: squirreljme-web-player-0.3.1
+          name: squirreljme-web-player-v67
           path: output/
           if-no-files-found: error
+      - name: Smoke test native startup (no graphics)
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          prefix = 'SQUIRRELJME.SQC/system-app-demo-hello.jar/'
+          with zipfile.ZipFile('output/squirreljme-0.3.1-fast.jar') as z:
+              with zipfile.ZipFile('smoke.jar','w',zipfile.ZIP_DEFLATED) as out:
+                  for n in z.namelist():
+                      if n.startswith(prefix) and len(n)>len(prefix):
+                          out.writestr(n[len(prefix):], z.read(n))
+          PY
+          cp output/squirreljme_libretro.js output/squirreljme_libretro.mjs
+          cat > smoke.mjs <<'JS'
+          import fs from 'node:fs';
+          import create from './output/squirreljme_libretro.mjs';
+          let bootOK = false;
+          function log(s) {
+            console.log(s);
+            if (String(s).includes('V67 native: boot succeeded')) bootOK = true;
+          }
+          const style = {setProperty(){}, removeProperty(){}};
+          const canvas = {width:240,height:320,clientWidth:240,clientHeight:320,style,
+            addEventListener(){},removeEventListener(){},getAttribute(){return '0'},setAttribute(){},focus(){},
+            getBoundingClientRect(){return {left:0,top:0,width:240,height:320}}};
+          const m = await create({noInitialRun:true,wasmBinary:fs.readFileSync('output/squirreljme_libretro.wasm'),
+            print:log,printErr:log,canvas});
+          globalThis.window = {getComputedStyle(){return {display:'block'}},addEventListener(){},
+            removeEventListener(){},devicePixelRatio:1,innerWidth:800,innerHeight:600,screen:{width:800,height:600},
+            matchMedia(){return {addEventListener(){},removeEventListener(){}}}};
+          globalThis.document = {addEventListener(){},removeEventListener(){},getElementById(){return canvas},
+            querySelector(){return canvas},body:{},documentElement:{},title:''};
+          globalThis.ResizeObserver = class {observe(){} disconnect(){}};
+          const base = '/home/web_user/retroarch/userdata', system = base+'/system';
+          for (const p of [system,base+'/content',base+'/saves',base+'/states']) m.FS.mkdirTree(p);
+          m.FS.writeFile(system+'/squirreljme-0.3.1-fast.jar',fs.readFileSync('output/squirreljme-0.3.1-fast.jar'));
+          m.FS.writeFile(base+'/content/game.jar',fs.readFileSync('smoke.jar'));
+          const cfg = base+'/retroarch.cfg';
+          m.FS.writeFile(cfg,[
+            'system_directory = "'+system+'"',
+            'savefile_directory = "'+base+'/saves"',
+            'savestate_directory = "'+base+'/states"',
+            'log_verbosity = "true"','libretro_log_level = "0"','frontend_log_level = "0"',
+            'video_driver = "null"','audio_driver = "null"','input_driver = "null"','menu_driver = "null"'
+          ].join('\n')+'\n');
+          try { m.callMain(['-v','--config',cfg,base+'/content/game.jar']); }
+          catch (e) { console.error(e.stack || e); process.exit(1); }
+          setTimeout(()=>{console.log('Native boot marker:',bootOK); process.exit(bootOK?0:1);},3000);
+          JS
+          timeout 60s node smoke.mjs
