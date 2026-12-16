@@ -1,4 +1,4 @@
-name: Build SquirrelJME browser player V67
+name: Build SquirrelJME browser player V68
 on:
   workflow_dispatch:
 
@@ -58,13 +58,21 @@ jobs:
           part=part.replace(a,b)
           s=s[:start]+part+s[end:]
           p.write_text(s)
+          # The single-thread backend must return a real, non-null virtual ID.
+          p=Path('nanocoat/lib/base/multithreadNone.c')
+          s=p.read_text()
+          a='static const sjme_thread sjme_singleCurrent;'
+          b='static const sjme_thread sjme_singleCurrent = 1;'
+          assert s.count(a)==1
+          p.write_text(s.replace(a,b))
+          print('V68 single-thread identity fixed.')
           p=Path('nanocoat/frontend/libretro/boot.c')
           s=p.read_text()
           a='\t/* Success! */\n\treturn true;\n\nfail_defaultLaunch:'
-          b='\tfprintf(stderr, "V67 native: boot succeeded\\n");\n\tfflush(stderr);\n'+a
+          b='\tfprintf(stderr, "V68 native: boot succeeded\\n");\n\tfflush(stderr);\n'+a
           assert s.count(a)==1
           p.write_text(s.replace(a,b))
-          print('V67 path checks and boot marker patched.')
+          print('V68 path checks and boot marker patched.')
           PY
       - name: Extract previously compiled Java runtime
         run: |
@@ -118,7 +126,7 @@ jobs:
           ls -lh output
       - uses: actions/upload-artifact@v4
         with:
-          name: squirreljme-web-player-v67
+          name: squirreljme-web-player-v68
           path: output/
           if-no-files-found: error
       - name: Smoke test native startup (no graphics)
@@ -139,7 +147,7 @@ jobs:
           let bootOK = false;
           function log(s) {
             console.log(s);
-            if (String(s).includes('V67 native: boot succeeded')) bootOK = true;
+            if (String(s).includes('V68 native: boot succeeded')) bootOK = true;
           }
           const style = {setProperty(){}, removeProperty(){}};
           const canvas = {width:240,height:320,clientWidth:240,clientHeight:320,style,
