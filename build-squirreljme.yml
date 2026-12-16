@@ -1,0 +1,76 @@
+name: Build SquirrelJME diagnostic core
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    name: Java runtime 0.3.1
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+      - name: Extract uploaded source
+        run: |
+          unzip -q SquirrelJME-SquirrelJME-0.3.1-44-gb985695.zip -d source
+          mkdir -p artifacts/runtime
+      - name: Build matching Java runtime
+        run: |
+          cd source/SquirrelJME-SquirrelJME-b985695
+          bash gradlew --no-daemon --stacktrace romSpringCoatRelease \
+            -Dsquirreljme.rom.path="$GITHUB_WORKSPACE/artifacts/runtime/squirreljme-0.3.1-fast.jar"
+          unzip -t "$GITHUB_WORKSPACE/artifacts/runtime/squirreljme-0.3.1-fast.jar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: squirreljme-runtime-0.3.1
+          path: artifacts/runtime/
+          if-no-files-found: error
+
+  core:
+    name: Emscripten diagnostic core
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract and patch uploaded source
+        run: |
+          unzip -q SquirrelJME-SquirrelJME-0.3.1-44-gb985695.zip -d source
+          unzip -q Java_V65_Native_Diagnostic_Source.zip -d diagnostic
+          cd source/SquirrelJME-SquirrelJME-b985695
+          patch -p1 < "$GITHUB_WORKSPACE/diagnostic/v65-native.patch"
+          # A statically linked archive is needed for RetroArch Web.
+          sed -i 's/^if(LIBRETRO_REALLY_STATIC)$/if(EMSCRIPTEN OR LIBRETRO_REALLY_STATIC)/' \
+            nanocoat/frontend/libretro/CMakeLists.txt
+      - name: Install Emscripten SDK
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git
+          cd emsdk
+          ./emsdk install 3.1.46
+          ./emsdk activate 3.1.46
+      - name: Build the native core
+        run: |
+          source emsdk/emsdk_env.sh
+          emcc --version
+          emcmake cmake -S source/SquirrelJME-SquirrelJME-b985695/nanocoat -B build-core \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSQUIRRELJME_SPECIAL_BUILD_LIBRETRO=ON \
+            -DSQUIRRELJME_BINARY_OUTPUT_ROOT=1 \
+            -DSQUIRRELJME_ENABLE_TESTING=OFF \
+            -DSQUIRRELJME_ENABLE_PACKING=OFF \
+            -DLIBRETRO_SUFFIX=_emscripten
+          cmake --build build-core --target squirreljme_libretro --parallel 2
+          test -s build-core/squirreljme_libretro_emscripten.a
+          mkdir -p artifacts/core
+          find build-core -type f -name '*.a' -exec cp --parents {} artifacts/core/ \;
+          emar t build-core/squirreljme_libretro_emscripten.a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: squirreljme-native-core-0.3.1
+          path: artifacts/core/
+          if-no-files-found: error
