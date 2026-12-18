@@ -226,18 +226,51 @@ fail_libraryNew:
 	return sjme_error_default(error);
 }
 
+
 sjme_errorCode sjme_nvm_rom_libraryFromZipFile(
 	sjme_attrInNotNull sjme_alloc_pool pool,
 	sjme_attrOutNotNull sjme_nvm_rom_library* outLibrary,
 	sjme_attrInNotNull const sjme_nal* nal,
 	sjme_attrInNotNull sjme_path* zipPath)
 {
-	if (pool == NULL || outLibrary == NULL || nal == NULL || zipPath == NULL)
+	sjme_errorCode error;
+	sjme_seekable seekable;
+
+	if (pool == NULL || outLibrary == NULL ||
+		nal == NULL || zipPath == NULL)
 		return SJME_ERROR_NULL_ARGUMENTS;
 
-	sjme_todo("Impl?");
-	return sjme_error_notImplemented(0);
+	/* File access must be supported. */
+	if (nal->fileOpen == NULL)
+		return SJME_ERROR_FILE_NOT_FOUND;
+
+	/* Open the ZIP file for reading. */
+	seekable = NULL;
+	if (sjme_error_is(error = nal->fileOpen(pool,
+		&zipPath->chars[0], &seekable,
+		SJME_NAL_OPEN_READ,
+		SJME_NAL_ADVISE_WHOLE_RANDOM)) ||
+		seekable == NULL)
+		goto fail_open;
+
+	/* Use the ZIP file name as the library name. */
+	if (sjme_error_is(error =
+		sjme_nvm_rom_libraryFromZipSeekable(
+			pool, outLibrary,
+			sjme_path_getBaseNameR(zipPath),
+			seekable)))
+		goto fail_fromZip;
+
+	return SJME_ERROR_NONE;
+
+fail_fromZip:
+	if (seekable != NULL)
+		sjme_closeable_close(SJME_AS_CLOSEABLE(seekable));
+
+fail_open:
+	return sjme_error_default(error);
 }
+
 
 sjme_errorCode sjme_nvm_rom_libraryFromZipMemory(
 	sjme_attrInNotNull sjme_alloc_pool pool,
