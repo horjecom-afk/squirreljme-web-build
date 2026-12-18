@@ -1,0 +1,128 @@
+name: Build SquirrelJME browser player V73 (prebuilt artifacts)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: Link RetroArch Web using verified V73 artifacts
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout V73 compatibility branch
+        uses: actions/checkout@v4
+        with:
+          ref: v73-universal-compatibility
+
+      - name: Extract prebuilt native core and Java runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unzip -q squirreljme-native-core-0.3.1.zip -d native
+          unzip -q squirreljme-runtime-0.3.1.zip -d runtime
+
+          CORE="native/build-core/squirreljme_libretro_emscripten.a"
+          JAR="runtime/squirreljme-0.3.1-fast.jar"
+
+          test -s "$CORE"
+          test -s "$JAR"
+          unzip -t "$JAR"
+
+          echo "Native core archive:"
+          ls -lh "$CORE"
+          echo "Runtime JAR:"
+          ls -lh "$JAR"
+
+          mkdir -p output
+
+      - name: Install matching Emscripten SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git
+          cd emsdk
+          ./emsdk install 3.1.46
+          ./emsdk activate 3.1.46
+
+      - name: Fetch RetroArch 1.22.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.22.2 \
+            https://github.com/libretro/RetroArch.git retroarch
+          git -C retroarch rev-parse HEAD
+
+      - name: Link browser engine from the prebuilt core
+        shell: bash
+        run: |
+          set -euo pipefail
+          source emsdk/emsdk_env.sh
+
+          emcc --version
+          emar t native/build-core/squirreljme_libretro_emscripten.a \
+            > /tmp/squirreljme-core-members.txt
+          test -s /tmp/squirreljme-core-members.txt
+
+          cp native/build-core/squirreljme_libretro_emscripten.a \
+            retroarch/libretro_emscripten.bc
+
+          cd retroarch
+          emmake make -f Makefile.emscripten \
+            LIBRETRO=squirreljme HAVE_THREADS=0 -j2 all
+
+          test -s squirreljme_libretro.js
+          test -s squirreljme_libretro.wasm
+
+      - name: Collect and validate V73 browser-player outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cp retroarch/squirreljme_libretro.js output/
+          cp retroarch/squirreljme_libretro.wasm output/
+          cp runtime/squirreljme-0.3.1-fast.jar output/
+
+          if [ -f retroarch/squirreljme_libretro.data ]; then
+            cp retroarch/squirreljme_libretro.data output/
+          fi
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile
+
+          out = Path("output")
+          required = [
+              "squirreljme_libretro.js",
+              "squirreljme_libretro.wasm",
+              "squirreljme-0.3.1-fast.jar",
+          ]
+          for name in required:
+              p = out / name
+              assert p.is_file() and p.stat().st_size > 0, f"Missing/empty: {name}"
+
+          wasm = (out / "squirreljme_libretro.wasm").read_bytes()
+          assert wasm[:4] == bytes([0, 97, 115, 109]), "Invalid WebAssembly magic"
+
+          with zipfile.ZipFile(out / "squirreljme-0.3.1-fast.jar") as jar:
+              bad = jar.testzip()
+              assert bad is None, f"Corrupt JAR entry: {bad}"
+              assert "SQUIRRELJME.SQC/launcher.main" in jar.namelist()
+
+          print("V73 browser-player outputs validated.")
+          PY
+
+          (cd output && sha256sum * > SHA256SUMS.txt)
+          ls -lh output
+
+      - name: Upload V73 browser-player artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: squirreljme-web-player-v73
+          path: output/
+          if-no-files-found: error
+          retention-days: 90
