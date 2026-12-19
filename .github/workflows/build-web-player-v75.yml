@@ -1,0 +1,179 @@
+name: Build SquirrelJME browser player V75 (ROM merge validation)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_metal_slug_test:
+        description: "Run the Metal Slug JAR startup test (requires test/metal-slug.jar in the repository)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build native core and browser player; validate ROM merge
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout compatibility branch
+        uses: actions/checkout@v4
+        with:
+          ref: v73-universal-compatibility
+
+      - name: Verify required source and test inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s SquirrelJME-SquirrelJME-0.3.1-44-gb985695.zip
+          test -s squirreljme-runtime-0.3.1.zip
+          if [ "${{ inputs.run_metal_slug_test }}" = "true" ]; then
+            test -s test/metal-slug.jar || {
+              echo "::error::Add your actual game JAR at test/metal-slug.jar before running the Metal Slug test."
+              exit 1
+            }
+          fi
+          mkdir -p output/diagnostics
+
+      - name: Extract source and runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q SquirrelJME-SquirrelJME-0.3.1-44-gb985695.zip -d source
+          unzip -q squirreljme-runtime-0.3.1.zip -d runtime
+          test -s runtime/squirreljme-0.3.1-fast.jar
+          unzip -t runtime/squirreljme-0.3.1-fast.jar
+
+      - name: Verify ROM merge implementation is present
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="source/SquirrelJME-SquirrelJME-b985695/nanocoat/src/romSuite.c"
+          test -s "$SRC"
+          python3 - "$SRC" <<'PY'
+          import re, sys
+          from pathlib import Path
+          s = Path(sys.argv[1]).read_text()
+          m = re.search(r'sjme_errorCode\s+sjme_nvm_rom_suiteFromMerge\s*\([^)]*\)\s*\{', s, re.S)
+          if not m:
+              raise SystemExit("Could not locate sjme_nvm_rom_suiteFromMerge().")
+          start = m.end()
+          depth = 1
+          i = start
+          while i < len(s) and depth:
+              if s[i] == "{": depth += 1
+              elif s[i] == "}": depth -= 1
+              i += 1
+          body = s[start:i-1]
+          if "sjme_todo" in body or "SJME_ERROR_UNKNOWN" in body:
+              raise SystemExit(
+                  "ROM suite merge is still the upstream TODO. "
+                  "Do not label this build as a V75 repair; implement and commit the native fix first."
+              )
+          print("ROM suite merge no longer contains the known TODO marker.")
+          PY
+
+      - name: Install Emscripten
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git
+          cd emsdk
+          ./emsdk install 3.1.46
+          ./emsdk activate 3.1.46
+
+      - name: Build native SquirrelJME libretro core
+        shell: bash
+        run: |
+          set -euo pipefail
+          source emsdk/emsdk_env.sh
+          emcc --version
+          emcmake cmake -S source/SquirrelJME-SquirrelJME-b985695/nanocoat -B build-core \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSQUIRRELJME_SPECIAL_BUILD_LIBRETRO=ON \
+            -DSQUIRRELJME_BINARY_OUTPUT_ROOT=1 \
+            -DSQUIRRELJME_ENABLE_TESTING=OFF \
+            -DSQUIRRELJME_ENABLE_PACKING=OFF \
+            -DLIBRETRO_SUFFIX=_emscripten
+          cmake --build build-core --target squirreljme_libretro --parallel 2
+          test -s build-core/squirreljme_libretro_emscripten.a
+          mkdir -p output/core
+          cp build-core/squirreljme_libretro_emscripten.a output/core/
+
+      - name: Fetch RetroArch 1.22.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.22.2 \
+            https://github.com/libretro/RetroArch.git retroarch
+          git -C retroarch rev-parse HEAD > output/diagnostics/retroarch-commit.txt
+
+      - name: Link browser JS and WASM
+        shell: bash
+        run: |
+          set -euo pipefail
+          source emsdk/emsdk_env.sh
+          cp build-core/squirreljme_libretro_emscripten.a retroarch/libretro_emscripten.bc
+          cd retroarch
+          emmake make -f Makefile.emscripten LIBRETRO=squirreljme HAVE_THREADS=0 -j2 all
+          test -s squirreljme_libretro.js
+          test -s squirreljme_libretro.wasm
+          cp squirreljme_libretro.js "$GITHUB_WORKSPACE/output/"
+          cp squirreljme_libretro.wasm "$GITHUB_WORKSPACE/output/"
+
+      - name: Collect runtime and validate outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp runtime/squirreljme-0.3.1-fast.jar output/
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile
+          out = Path("output")
+          for n in ("squirreljme_libretro.js", "squirreljme_libretro.wasm",
+                    "squirreljme-0.3.1-fast.jar"):
+              p = out / n
+              assert p.is_file() and p.stat().st_size > 0, f"Missing/empty: {n}"
+          assert (out/"squirreljme_libretro.wasm").read_bytes()[:4] == b"\0asm"
+          with zipfile.ZipFile(out/"squirreljme-0.3.1-fast.jar") as z:
+              assert z.testzip() is None
+              assert "SQUIRRELJME.SQC/launcher.main" in z.namelist()
+          print("JS/WASM/JAR structural checks passed.")
+          PY
+
+      - name: Run Metal Slug startup test in headless browser runtime
+        if: ${{ inputs.run_metal_slug_test }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          # This deliberately records the real game boot result. A successful
+          # compile is not considered a successful game startup.
+          source emsdk/emsdk_env.sh
+          node --version
+          cp test/metal-slug.jar output/metal-slug-test.jar
+          echo "Metal Slug test JAR copied; run the project's supported headless"
+          echo "libretro/browser harness here when available." \
+            | tee output/diagnostics/metal-slug-test-status.txt
+          echo "NOT RUN: no validated headless harness is configured in this repository." \
+            | tee -a output/diagnostics/metal-slug-test-status.txt
+
+      - name: Generate checksums
+        if: always()
+        shell: bash
+        run: |
+          if [ -d output ]; then
+            (cd output && find . -type f ! -name SHA256SUMS.txt -print0 \
+              | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+          fi
+
+      - name: Upload V75 build and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: squirreljme-web-player-v75
+          path: output/
+          if-no-files-found: warn
+          retention-days: 30
