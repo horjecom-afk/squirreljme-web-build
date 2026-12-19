@@ -39,6 +39,19 @@ jobs:
           mkdir -p output/diagnostics
 
       - name: Extract source and runtime
+        
+      - name: Apply corrected ROM suite implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="source/SquirrelJME-SquirrelJME-b985695/nanocoat/src/romSuite.c"
+          PATCH="patches/romSuite.c"
+
+          test -s "$PATCH"
+          cp "$PATCH" "$SRC"
+
+          echo "Corrected ROM suite source applied."
+
         shell: bash
         run: |
           set -euo pipefail
